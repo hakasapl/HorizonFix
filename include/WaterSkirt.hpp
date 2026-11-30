@@ -27,6 +27,8 @@ public:
     static constexpr const char* K_TILE_NAME
         = "HSF_WaterSkirt"; /**< Name of tiles; SkirtDepth identifies skirt render passes by this name */
     static constexpr const char* K_ROOT_NAME = "HSF_WaterSkirtRoot"; /**< Name of the tile parent node */
+    static constexpr const char* K_BAND_ROOT_NAME
+        = "HSF_HorizonBandRoot"; /**< Name of the horizon blend band's parent node */
 
 private:
     /**
@@ -143,7 +145,13 @@ private:
         s_tiles; /**< Live tile geometries, index-matched to s_layout */
     static inline std::vector<RelTile> s_layout; /**< Relative tile layout, rebuilt per worldspace */
     static inline RE::NiPointer<RE::NiNode>
-        s_skirtRoot; /**< Parent node holding every tile, attached under the LOD roots */
+        s_skirtRoot; /**< Parent node holding every tile, listed in the portal graph (see enlistSkirtRoot) */
+    static inline RE::NiPointer<RE::NiNode>
+        s_bandRoot; /**< Parent node for the horizon blend band, attached under the LOD land root. Kept apart
+                       from s_skirtRoot so the water mask pass never draws the band's effect shader */
+    static inline RE::NiPointer<RE::BSPortalGraph>
+        s_enlistedGraph; /**< Portal graph whose always-render list holds s_skirtRoot; the reference keeps a
+                            graph the scene has already swapped out alive until the root is taken off it */
     static inline RE::TESWorldSpace* s_skirtWorldSpace; /**< Worldspace the current skirt was built for */
     static inline int s_centerBx; /**< X index of the LOD32 block the skirt is centered on */
     static inline int s_centerBy; /**< Y index of the LOD32 block the skirt is centered on */
@@ -416,6 +424,27 @@ private:
      * @brief Detaches every tile and the skirt root from the scene and resets all cached state
      */
     static void removeSkirt();
+
+    /**
+     * @brief Keeps the skirt root listed in the scene's current portal graph
+     *
+     * The game's water mask pass (the STENCIL technique that writes the water mask and water
+     * motion vectors for its temporal water blend and TAA) does not walk the LOD scene graph.
+     * It culls each loaded cell's water, the interior room nodes, and the portal graph's
+     * always-render list, so water anywhere else renders without the mask: it misses the
+     * temporal water blend and has no water motion vectors for TAA to reproject it with,
+     * unlike the cell water beside it. The main view culls that same list, so a root listed
+     * there renders once in the main view and also gets the mask. The scene swaps portal
+     * graphs on cell and worldspace transitions, so this runs every frame and moves the root
+     * to the current graph. Without a graph the root falls back to the LOD land root, which
+     * still renders it, without the mask.
+     */
+    static void enlistSkirtRoot();
+
+    /**
+     * @brief Takes the skirt root out of the portal graph it is listed in, or off its scene parent
+     */
+    static void delistSkirtRoot();
 
     /**
      * @brief Clones the template water quad through the engine's NiCloningProcess
