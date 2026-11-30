@@ -124,10 +124,11 @@ auto SkirtDepth::getNoClipState(REX::W32::ID3D11RasterizerState* currentPtr) -> 
     }
 
     // Copy the current state's description (or the D3D11 defaults when nothing
-    // is bound), turn off depth clipping, and push the fragments a fixed margin
-    // of depth-buffer quanta behind their true depth (see K_SKIRT_DEPTH_BIAS:
+    // is bound), turn off depth clipping, and push the fragments a small margin
+    // of depth-buffer quanta, plus a fraction of their own depth slope, behind
+    // their true depth (see K_SKIRT_DEPTH_BIAS and K_SKIRT_SLOPE_DEPTH_BIAS:
     // guarantees the skirt loses against the coplanar real water at any distance,
-    // where a world-space height offset cannot)
+    // where a world-space height offset cannot, without misreporting its distance)
     REX::W32::D3D11_RASTERIZER_DESC desc {};
     if (currentPtr != nullptr) {
         currentPtr->GetDesc(&desc);
@@ -139,7 +140,7 @@ auto SkirtDepth::getNoClipState(REX::W32::ID3D11RasterizerState* currentPtr) -> 
     desc.depthClipEnable = 0;
     desc.depthBias = K_SKIRT_DEPTH_BIAS;
     desc.depthBiasClamp = 0.0F;
-    desc.slopeScaledDepthBias = 0.0F;
+    desc.slopeScaledDepthBias = K_SKIRT_SLOPE_DEPTH_BIAS;
 
     REX::W32::ID3D11RasterizerState* created = nullptr;
     if (device->CreateRasterizerState(&desc, &created) < 0 || created == nullptr) {

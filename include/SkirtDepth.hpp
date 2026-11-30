@@ -29,12 +29,17 @@ private:
     static constexpr std::size_t K_NOCLIP_CACHE_SIZE
         = 8; /**< Max distinct rasterizer states to keep no-clip copies of */
 
-    // Depth that beyond-far-plane fragments clamp to: eight quanta of a 24-bit
-    // depth buffer below the far plane. Strictly closer than the 1.0 clear value
-    // so the backdrop passes the depth test in the horizon gap, yet behind
-    // everything more than a handful of units inside the far plane. Exactly
-    // representable in both D24 and D32F buffers.
-    static constexpr float K_BACKDROP_DEPTH = 1.0F - (8.0F / 16777216.0F);
+    // How far below the far plane beyond-far-plane fragments clamp to, in quanta of a
+    // 24-bit depth buffer
+    static constexpr std::int32_t K_BACKDROP_QUANTA = 8;
+
+    // Depth that beyond-far-plane fragments clamp to: K_BACKDROP_QUANTA below the far
+    // plane. Strictly closer than the 1.0 clear value so the backdrop passes the depth
+    // test in the horizon gap, yet behind everything more than a handful of units inside
+    // the far plane. Exactly representable in both D24 and D32F buffers. Community
+    // Shaders folds its own beyond-far water onto the same value (HorizonFix::FoldedDepth
+    // in its shaders), so keep the two equal.
+    static constexpr float K_BACKDROP_DEPTH = 1.0F - (static_cast<float>(K_BACKDROP_QUANTA) / 16777216.0F);
 
     // Constant rasterizer depth bias for skirt passes, in depth-buffer quanta.
     // Skirt tiles are coplanar with the game's real water around the player; both
@@ -45,10 +50,28 @@ private:
     // from high viewpoints) and a larger dip shows as a seam. A bias in DEPTH
     // UNITS pushes every skirt fragment a guaranteed margin behind its true depth
     // at every distance, so the skirt reliably loses against coplanar water while
-    // still winning the empty horizon (bias can only make the skirt lose more,
-    // never win wrongly). 256 quanta ~= 1.5e-5 depth: far above coplanar rounding,
-    // far below any real geometric separation.
-    static constexpr std::int32_t K_SKIRT_DEPTH_BIAS = 256;
+    // still winning the empty horizon.
+    //
+    // The narrowed viewport (maxDepth = K_BACKDROP_DEPTH) scales every skirt depth by
+    // 1 - K_BACKDROP_QUANTA quanta, which near the far plane pulls fragments about
+    // K_BACKDROP_QUANTA quanta CLOSER. The bias first cancels that, then adds a few
+    // quanta of margin for coplanar rounding.
+    //
+    // It has to stay small: renderers that fog water from the depth buffer after the
+    // water pass (Community Shaders 2.0 with Physical Sky or Exponential Height Fog) read
+    // distance from it. Depth precision is so coarse near the far plane that a bias of a
+    // few hundred quanta would move a tile 200k units away to ~250k and clamp everything
+    // past ~258k onto the far plane, fogging the skirt visibly more than the real water
+    // beside it. At this size the net push stays within ~1% of the true distance across
+    // the far range.
+    static constexpr std::int32_t K_SKIRT_DEPTH_BIAS = K_BACKDROP_QUANTA + 4;
+
+    // Slope-scaled rasterizer depth bias for skirt passes, in units of the fragment's
+    // own depth slope. Two coplanar triangles with different vertices can interpolate
+    // depth differently by a fraction of the per-pixel slope, which at grazing angles
+    // exceeds the constant margin above. One slope unit is at most one pixel's worth of
+    // depth along the view ray, so it stays invisible in anything read back from depth.
+    static constexpr float K_SKIRT_SLOPE_DEPTH_BIAS = 1.0F;
 
     // State between a Setup/Restore pair; water passes render on a single thread.
     static inline std::array<REX::W32::D3D11_VIEWPORT, K_MAX_VIEWPORTS>

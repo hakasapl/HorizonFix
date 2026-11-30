@@ -213,11 +213,14 @@ void WaterSkirt::searchTemplateQuad(RE::NiAVObject* objPtr,
 
 void WaterSkirt::removeSkirt()
 {
-    // The horizon blend band hangs under the skirt root; unhook it first so its cached
+    // The horizon blend band hangs under the band root; unhook it first so its cached
     // model survives the root teardown below
     HorizonBand::detach();
 
-    // Detach every tile from the scene graph; the NiPointers in s_tiles still
+    // Take the skirt root out of the portal graph before releasing anything it holds
+    delistSkirtRoot();
+
+    // Detach every tile from the skirt root; the NiPointers in s_tiles still
     // hold the last references until the clear below
     for (const auto& tile : s_tiles) {
         if (tile) {
@@ -227,12 +230,13 @@ void WaterSkirt::removeSkirt()
         }
     }
 
-    // Detach and release the root node itself
-    if (s_skirtRoot) {
-        if (auto* const parent = s_skirtRoot->parent) {
-            parent->DetachChild(s_skirtRoot.get());
+    // Detach and release both root nodes
+    s_skirtRoot.reset();
+    if (s_bandRoot) {
+        if (auto* const parent = s_bandRoot->parent) {
+            parent->DetachChild(s_bandRoot.get());
         }
-        s_skirtRoot.reset();
+        s_bandRoot.reset();
     }
     s_farWaterDistance.store(0.0F, std::memory_order_release);
 
@@ -245,6 +249,64 @@ void WaterSkirt::removeSkirt()
     s_centerBx = std::numeric_limits<int>::max();
     s_centerBy = std::numeric_limits<int>::max();
     s_nearMap = NearMapCoverage {};
+}
+
+void WaterSkirt::enlistSkirtRoot()
+{
+    if (!s_skirtRoot) {
+        return;
+    }
+
+    // The scene's current portal graph: the one the main view and the water mask pass
+    // both cull each frame (the engine copies it into its culling entry before culling)
+    auto* const sceneNode = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
+    RE::BSPortalGraph* const graph = sceneNode != nullptr ? sceneNode->GetRuntimeData().portalGraph : nullptr;
+
+    // Already listed in this graph (it may also have been cleared since): nothing to do
+    if (graph != nullptr && graph == s_enlistedGraph.get()) {
+        const auto& list = graph->alwaysRenderChildren;
+        if (std::ranges::any_of(list, [](const auto& child) { return child.get() == s_skirtRoot.get(); })) {
+            return;
+        }
+    }
+    // No graph and already on the fallback parent: nothing to do either
+    if (graph == nullptr && s_enlistedGraph == nullptr && s_skirtRoot->parent != nullptr) {
+        return;
+    }
+
+    delistSkirtRoot();
+    if (graph != nullptr) {
+        graph->alwaysRenderChildren.push_back(RE::NiPointer<RE::NiAVObject> {s_skirtRoot.get()});
+        s_enlistedGraph.reset(graph);
+        spdlog::debug("Water skirt: listed in portal graph {:#x}", reinterpret_cast<std::uintptr_t>(graph));
+    } else if (s_bandRoot && s_bandRoot->parent != nullptr) {
+        // No portal graph to list in: hang the tiles next to the band so they still render
+        s_bandRoot->parent->AttachChild(s_skirtRoot.get(), true);
+        spdlog::debug("Water skirt: no portal graph, attached under the LOD land root");
+    }
+}
+
+void WaterSkirt::delistSkirtRoot()
+{
+    if (!s_skirtRoot) {
+        s_enlistedGraph.reset();
+        return;
+    }
+
+    if (s_enlistedGraph) {
+        auto& list = s_enlistedGraph->alwaysRenderChildren;
+        for (auto it = list.begin(); it != list.end(); ++it) {
+            if (it->get() == s_skirtRoot.get()) {
+                list.erase(it);
+                break;
+            }
+        }
+        s_enlistedGraph.reset();
+    }
+
+    if (auto* const parent = s_skirtRoot->parent) {
+        parent->DetachChild(s_skirtRoot.get());
+    }
 }
 
 auto WaterSkirt::cloneTemplate(RE::BSTriShape* templatePtr) -> RE::NiPointer<RE::BSGeometry>
@@ -387,6 +449,10 @@ void WaterSkirt::updateVisibility()
     if (s_tiles.empty()) {
         return;
     }
+
+    // Follow the scene onto a new portal graph (cell and worldspace transitions swap it)
+    enlistSkirtRoot();
+
     if (s_mapMenuOpen) {
         return; // skirt is hidden at the root while the map is up
     }
@@ -749,10 +815,13 @@ void WaterSkirt::setMapMenuOpen(bool open)
 {
     s_mapMenuOpen = open;
 
-    // One cull flag on the root hides every tile at once
+    // One cull flag on each root hides every tile, and the band, at once
     if (s_skirtRoot) {
         s_skirtRoot->SetAppCulled(open);
         s_farWaterDistance.store(open ? 0.0F : s_layoutRadius, std::memory_order_release);
+    }
+    if (s_bandRoot) {
+        s_bandRoot->SetAppCulled(open);
     }
 
     // On close, re-run the full update in case the player fast-traveled from the map
@@ -795,8 +864,8 @@ void WaterSkirt::resetRimQuality() { setRimQuality(ConfigLoader::getIniRimQualit
 
 void WaterSkirt::refreshBand()
 {
-    if (s_skirtRoot) {
-        HorizonBand::ensure(s_skirtRoot.get(), s_skirtHeight);
+    if (s_bandRoot) {
+        HorizonBand::ensure(s_bandRoot.get(), s_skirtHeight);
     }
 }
 
@@ -1034,7 +1103,9 @@ void WaterSkirt::updateSkirt()
         s_centerBx = centerBx;
         s_centerBy = centerBy;
         refreshNearMapCoverage();
-        HorizonBand::ensure(s_skirtRoot.get(), s_skirtHeight);
+        if (s_bandRoot) {
+            HorizonBand::ensure(s_bandRoot.get(), s_skirtHeight);
+        }
         return;
     }
 
@@ -1078,21 +1149,30 @@ void WaterSkirt::updateSkirt()
     // Compute the disc of tile positions/sizes around the player's block
     buildLayout();
 
-    // All tiles live under a dedicated root node, in true world coordinates.
+    // All tiles live under a dedicated root node, in true world coordinates. It has no
+    // scene-graph parent: enlistSkirtRoot lists it in the portal graph instead, so the
+    // game's water mask pass covers the tiles (see enlistSkirtRoot).
     const auto childHint = static_cast<std::uint16_t>(std::min<std::size_t>(s_layout.size(), 0xFFFF));
     s_skirtRoot = RE::NiPointer<RE::NiNode> {RE::NiNode::Create(childHint)};
-    if (!s_skirtRoot) {
+    s_bandRoot = RE::NiPointer<RE::NiNode> {RE::NiNode::Create(1)};
+    if (!s_skirtRoot || !s_bandRoot) {
+        s_skirtRoot.reset();
+        s_bandRoot.reset();
         return;
     }
     s_skirtRoot->name = K_ROOT_NAME;
+    s_bandRoot->name = K_BAND_ROOT_NAME;
+    // The always-render list frustum-tests each entry's own bound; the tiles below cull
+    // themselves (updateVisibility), so the root must always pass
+    s_skirtRoot->GetFlags().set(RE::NiAVObject::Flag::kAlwaysDraw);
 
-    // Attaching under the LOD land root instead makes the skirt sort with the
-    // terrain pass, so water draws after (on top of) distant land
+    // The horizon blend band hangs under the LOD land root (the water LOD root when there
+    // is none), so it sorts with the terrain pass and stays out of the water mask pass
     auto* attachRoot = root;
     if (tes->lodLandRoot != nullptr) {
         attachRoot = tes->lodLandRoot;
     }
-    attachRoot->AttachChild(s_skirtRoot.get(), true);
+    attachRoot->AttachChild(s_bandRoot.get(), true);
 
     // Clone one tile per layout entry. The inflated model bound plus kAlwaysDraw
     // makes the engine's frustum culling always pass (tiles beyond the far plane
@@ -1119,14 +1199,16 @@ void WaterSkirt::updateSkirt()
     s_centerBx = centerBx;
     s_centerBy = centerBy;
     refreshNearMapCoverage();
+    enlistSkirtRoot();
 
-    // The horizon blend band (if enabled) lives under the skirt root and shares its
-    // worldspace gating and map-menu hiding
-    HorizonBand::ensure(s_skirtRoot.get(), s_skirtHeight);
+    // The horizon blend band (if enabled) lives under its own root next to the skirt and
+    // shares its worldspace gating and map-menu hiding
+    HorizonBand::ensure(s_bandRoot.get(), s_skirtHeight);
 
     // If the map opened while we were building, honor the hidden state immediately
     if (s_mapMenuOpen) {
         s_skirtRoot->SetAppCulled(true);
+        s_bandRoot->SetAppCulled(true);
     }
     s_farWaterDistance.store(s_mapMenuOpen ? 0.0F : s_layoutRadius, std::memory_order_release);
 
